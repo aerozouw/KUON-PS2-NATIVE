@@ -36,6 +36,7 @@
 #include "ps2host/disc.h"
 #include "ps2host/memory.h"
 #include "ps2host/run.h"
+#include "ps2host/iop_vm.h"
 #include "ps2host/profile.h"
 
 namespace ps2host {
@@ -260,7 +261,13 @@ void PutClock(Vm& vm, u32 p, u64 clock) {
 u64 GetClock(Vm& vm, u32 p) { return u64(vm.Read(p, 4)) | (u64(vm.Read(p + 4, 4)) << 32); }
 
 Outcome GetSystemTime(Vm& vm, Context& c) {
-    PutClock(vm, A(vm, c, 0), UsToClock(vm.NowUs()));
+    // (Kuon patch: the virtual clock stands still while the IOP runs, and FSSDIVAG.IRX waits 43 microseconds by
+    // reading it over and over - until its slice ran out. A microsecond a read while the clock stands.)
+    static u64 clock = 0, last = 0;
+    const u64 ns = ClockNs();
+    last = ns == clock ? std::max(last + 1, vm.NowUs()) : vm.NowUs();
+    clock = ns;
+    PutClock(vm, A(vm, c, 0), UsToClock(last));
     return Ret(c, KE_OK);
 }
 
@@ -1172,7 +1179,9 @@ Outcome SdVoiceTrans(Vm& vm, Context& c) {
     // writing through the SPU2's registers, finished when the call returns.
     if (!(mode & 8)) s.pending.push_back(channel);
     // As libsd answers (ps2sdk voice.c): DMA the size, IO-mode writes 0.
-    return Ret(c, (mode & 8) ? 0 : size);
+    // The DMA moves whole 64-byte blocks and libsd answers with what it moved:
+    // Kuon compares the answer with its size rounded up, and drops the bank otherwise.
+    return Ret(c, (mode & 8) ? 0 : (size + 63) & ~63u);
 }
 
 Outcome SdVoiceTransStatus(Vm&, Context& c) { return Ret(c, 1); }     // complete
@@ -1191,11 +1200,19 @@ Outcome SdBlockTrans(Vm& vm, Context& c) {
     b.active = true;
     // Written to the core (SD_TRANS_WRITE): its sound-data input plays the
     // buffer, from IOP memory, as the half-buffer interrupts below pace it.
-    if ((mode & 3) == 0 && address < kRamSize && size <= kRamSize - address)
-        S().spu.SetInput(channel, vm.ram + address, size);
+    // SD_TRANS_WRITE_FROM (3, Kuon's movies: Kuon patch) the same, from the fifth argument's address on.
+    u32 start = 0;
+    if ((mode & 3) == 3) {
+        const u32 from = A(vm, c, 4);
+        if (from >= address && from < address + size) start = from - address;
+        static int told = 0;
+        if (told++ < 3) std::fprintf(stderr, "[iop] SdBlockTrans from %08X (buffer %08X, %u bytes)\n", from, address, size);
+    }
+    if (((mode & 3) == 0 || (mode & 3) == 3) && address < kRamSize && size <= kRamSize - address)
+        S().spu.SetInput(channel, vm.ram + address, size, start);
     b.address = address;
     b.size = size;
-    b.half = 0;
+    b.half = start >= size / 2 ? 1 : 0;
     const u32 bytes = (mode & 0x10) ? size / 2 : size;
     b.period_us = u64(bytes) * 1000000 / 192000;
     b.due_us = vm.NowUs() + b.period_us;
@@ -1374,7 +1391,23 @@ std::map<std::pair<std::string, u32>, std::string> LoadNames() {
 
 }  // namespace
 
+std::map<std::pair<std::string, u32>, HostFunction>& PortLibraries() {
+    static std::map<std::pair<std::string, u32>, HostFunction> table;
+    return table;
+}
+
+void RegisterLibraryFunction(const std::string& library, u32 index, HostFunction function) {
+    PortLibraries()[{library, index}] = std::move(function);
+}
+
 Library FindLibrary(const std::string& library, u32 index) {
+    if (const auto port = PortLibraries().find({library, index}); port != PortLibraries().end()) {
+        const HostFunction function = port->second;
+        return [function](Vm& vm, Context& c) {
+            const u32 args[4] = {A(vm, c, 0), A(vm, c, 1), A(vm, c, 2), A(vm, c, 3)};
+            return Ret(c, function(args, vm.ram));
+        };
+    }
     const auto found = Table().find({library, index});
     if (found != Table().end()) return found->second;
     const auto network = NetworkLibraries().find({library, index});

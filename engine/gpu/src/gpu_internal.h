@@ -71,6 +71,8 @@ inline WaitReason g_waits[16] = {};
 /* The device takes VK_ATTACHMENT_LOAD_OP_NONE (VK_EXT/KHR_load_store_op_none,
    enabled by the Display where offered): an attachment a pass never reads. */
 inline bool g_load_op_none = false;
+/* (Kuon patch.) A colour write mask of nothing made with a blend that keeps the target, too (Adreno 5xx). */
+inline bool g_vk_mask_by_blend = false;
 
 /* Which Vulkan the device draws with (vk_device.cpp): 1.3; 1.2 with
    VK_KHR_dynamic_rendering; 1.1 or 1.2 with render passes (the renderer's

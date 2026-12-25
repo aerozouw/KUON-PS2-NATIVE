@@ -455,6 +455,40 @@ u64 g_vif1_transfers = 0;       // DMA to VIF1 started: a game's frame of geomet
 void SetFrameTimes(unsigned every) { g_frame_times = every; }
 
 /* --frame-times: the frames since the last line, and how fast they went. */
+/* (Kuon patch.) A place that stays slow records a frame of itself (as F12), to be looked into without the player
+   having to: under 50 pictures a second in three reports on end, the GS thread behind; three a session at most, a
+   while apart, none past 25 kept. `auto_capture=off` in pc_settings.ini: never. So does one whose images go back to
+   memory over and over (25 a picture; Kuon's places have 4 or 5), slow or not: what made the manor's corridor slow. */
+void CaptureIfSlow(u64 frame, double pictures, double blanks, double gs_busy) {
+#ifdef __ANDROID__
+    static const bool on = Setting("auto_capture", "on") != "off";
+    static int slow = 0, made = 0, again = 0;
+    static u64 last_backs = 0;
+    const u64 backs = GpuWriteBacks();
+    const double each = pictures > 12 ? double(backs - last_backs) / (pictures * double(g_frame_times) / std::max(blanks, 1.0)) : 0;
+    last_backs = backs;
+    static u64 not_before = 0;
+    if (!on || made >= 3) return;
+    // (Under 42 a second at once: a screen effect's dip lasts two or three seconds, over before a third report.)
+    slow = pictures > 12 && pictures < 50 && blanks > 40 && gs_busy > 0.8 ? slow + (pictures < 42 ? 3 : 1) : 0;
+    again = each > 25 ? again + 1 : 0;
+    if (again == 1) std::fprintf(stderr, "[repeat] frame %llu: %.0f write-backs a picture\n", (unsigned long long)frame, each);
+    if ((slow < 3 && again < 3) || frame < not_before) return;
+    std::error_code error;
+    const auto dir = std::filesystem::path(SettingsPath()).parent_path() / "captures";
+    const auto kept = std::distance(std::filesystem::directory_iterator(dir, error), std::filesystem::directory_iterator());
+    if (!error && kept >= 25) return;
+    std::fprintf(stderr, "[capture] slow here (%.1f pictures a second, %.0f write-backs a picture): a frame recorded\n",
+                 pictures, each);
+    slow = again = 0;
+    ++made;
+    not_before = frame + 3000;
+    RequestCapture();
+#else
+    (void)frame; (void)pictures; (void)blanks; (void)gs_busy;
+#endif
+}
+
 void FrameTimes(u64 frame) {
     using Clock = std::chrono::steady_clock;
     static Clock::time_point last = Clock::now();
@@ -473,6 +507,7 @@ void FrameTimes(u64 frame) {
                                 .c_str()
                           : "",
                       int(100.0 * double(gs_us - last_gs_us) / 1e6 / seconds + 0.5));
+    const double gs_busy = seconds > 0 ? double(gs_us - last_gs_us) / 1e6 / seconds : 0.0;
     last_worker_us = worker_us;
     last_gs_us = gs_us;
     // The EE's waits for the worker, when it waited at all.
@@ -541,6 +576,8 @@ void FrameTimes(u64 frame) {
                  (idle != last_idle && seconds > 0
                       ? ", EE idle " + std::to_string(int(100.0 * double(idle - last_idle) / 1e9 / seconds + 0.5)) + "%"
                       : std::string()) + job_text).c_str());
+    if (seconds > 0)
+        CaptureIfSlow(frame, double(g_vif1_transfers - last_transfers) / seconds, double(frame - last_frame) / seconds, gs_busy);
     last_lost = lost;
     last_idle = idle;
     last = now;
@@ -889,8 +926,10 @@ void InstallDevices() {
         });
     });
     m.OnRead(kGsCsr, [](u32, u64 stored) {
-        static u64 field = 0;
-        field ^= 1u << 13;                          // FIELD alternates each frame
+        // FIELD follows the vertical blank, not the reads (Kuon patch): Kuon's vblank handler
+        // reads it once a blank and sceGsSyncV once more, so a bit turned over by each read
+        // was the same at every sceGsSyncV, and startDisplay waited for the other for ever.
+        const u64 field = (FrameNumber() & 1) << 13;
         return (stored & ~u64(1u << 13)) | field | (1u << 3);   // VSINT pending
     });
     m.OnRead(0x1000F000u, [](u32, u64) { return u64(IntcStat()); });     // INTC_STAT

@@ -20,6 +20,7 @@
 #define PS2HOST_IOP_VM_H
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,12 @@ namespace iop {
    game loads it. Ports register theirs. */
 void RunModule(const std::string& file_name);
 bool RunsModule(const std::string& path);
+
+/* A function of a library that one of the game's own modules exports, done by the
+   port instead of that module: `args` are its first four, `ram` the IOP's 2 MB.
+   Register before the module that imports it loads. */
+using HostFunction = std::function<std::uint32_t(const std::uint32_t* args, std::uint8_t* ram)>;
+void RegisterLibraryFunction(const std::string& library, std::uint32_t index, HostFunction function);
 
 /* Loads and starts a module image; its start routine's result (0: resident,
    1: no resident, 2: removable) goes to *result. False if it cannot be loaded. */

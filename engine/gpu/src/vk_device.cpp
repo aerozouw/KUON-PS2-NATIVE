@@ -123,6 +123,7 @@ bool VkDevicePath(VkPhysicalDevice gpu, VkPath* path, bool* baked, std::string* 
 void VkDeviceSetup::Fill(VkPhysicalDevice gpu, VkPath path, bool baked) {
     const std::vector<VkExtensionProperties> offered = Extensions(gpu);
     vkGetPhysicalDeviceFeatures(gpu, &supported);
+    if (std::getenv("PS2HOST_GPU_NO_DUAL_SOURCE")) supported.dualSrcBlend = VK_FALSE;   // (a test: many Malis lack it)
     features.features.dualSrcBlend = supported.dualSrcBlend;    // the GS's blend factor as a second output
     features.features.logicOp = supported.logicOp;              // FBMSK's partly masked channels
     features.features.textureCompressionBC = supported.textureCompressionBC;     // texture packs' DDS
@@ -164,6 +165,19 @@ void VkDeviceSetup::Fill(VkPhysicalDevice gpu, VkPath path, bool baked) {
     if (Offers(offered, "VK_KHR_load_store_op_none")) load_none = "VK_KHR_load_store_op_none";
     else if (Offers(offered, "VK_EXT_load_store_op_none")) load_none = "VK_EXT_load_store_op_none";
     if (load_none) extensions.push_back(load_none);
+    // (Kuon patch.) What this GPU can do, for a log from a phone that is not here.
+    VkFormatProperties depth{};
+    vkGetPhysicalDeviceFormatProperties(gpu, VK_FORMAT_D32_SFLOAT_S8_UINT, &depth);
+    const bool has_depth = (depth.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+    std::fprintf(stderr, "[gpu] %s: vendor %04X, device %08X, driver %08X; dual source %d, logic op %d, cull distance %d, "
+                         "clip distance %d, robust %d, D32S8 %d; push %u, storage align %u, image %u\n",
+                 p.deviceName, p.vendorID, p.deviceID, p.driverVersion, int(supported.dualSrcBlend), int(supported.logicOp),
+                 int(supported.shaderCullDistance), int(supported.shaderClipDistance), int(supported.robustBufferAccess),
+                 int(has_depth), p.limits.maxPushConstantsSize, unsigned(p.limits.minStorageBufferOffsetAlignment),
+                 p.limits.maxImageDimension2D);
+    if (!has_depth) std::fprintf(stderr, "[gpu] this GPU has no D32_SFLOAT_S8_UINT depth buffer: the game cannot draw on it\n");
+    // Adreno 5xx does not keep to a colour write mask of nothing (PPSSPP's Vulkan driver bugs): gs_renderer's Blending.
+    g_vk_mask_by_blend = p.vendorID == 0x5143 && p.deviceID >= 0x05000000 && p.deviceID < 0x06000000;
 }
 
 namespace {

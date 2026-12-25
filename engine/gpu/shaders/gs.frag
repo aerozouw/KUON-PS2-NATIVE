@@ -76,6 +76,9 @@ layout(constant_id = 0) const uint kFeatures = 0xFFFFFFFFu;
 const uint kTextured = 1u, kReplaced = 2u, kMip = 4u, kLinear = 8u, kExpand = 16u, kFine = 32u, kSnap = 64u,
            kFog = 128u, kAlphaTest = 256u, kPabe = 512u, kLogic = 1024u, kSixteen = 2048u;
 bool Has(uint feature) { return (kFeatures & feature) != 0u; }
+// (Kuon patch.) The tags another game puts on its draws (a car's paint, a soft particle): Kuon has none, and the
+// code for them - a loop over an array of coordinates, the footprint's derivatives - was in every pixel's shader.
+const bool kGameTags = false;
 const float kEdge = 1.0 / 16384.0;       // Sample's nudge past a texel's edge
 
 float Ta0() { return float(p.texa & 255u); }
@@ -589,6 +592,8 @@ void main() {
             const vec2 r = coordinate.xy / coordinate.z * vec2(TextureSize());
             t = SampleModern(uv, dFdx(r), dFdy(r), int((p.bilinear >> 2) & 7u),
                              float(1u << ((p.blend_ops >> 22) & 7u)));
+        } else if (!kGameTags) {
+            t = Sample(uv);
         } else {
             // A car's paint reflecting its sphere map (the Fresnel tag, below):
             // a map drawn each frame, no mipmaps - where it is minified, four
@@ -659,7 +664,7 @@ void main() {
         if (p.pabe == 2u && c.a >= 128.0) discard;
     }
 
-    if (((p.blend_ops >> 19) & 1u) != 0u) {
+    if (kGameTags && ((p.blend_ops >> 19) & 1u) != 0u) {
         // A car's paint taking its reflection from a sphere map (a game's
         // tag): the map's centre the view straight back, its rim grazing -
         // N.V = sqrt(1 - r^2) - and a Fresnel term (Schlick's, softened) on
@@ -681,7 +686,7 @@ void main() {
     }
 
 #ifndef SHADER_BLEND
-    if (((p.blend_ops >> 21) & 1u) != 0u) {
+    if (kGameTags && ((p.blend_ops >> 21) & 1u) != 0u) {
         // A soft particle (a game's tag): faded as it nears what is behind
         // it, so smoke and fire meet the road and the cars without a seam.
         const vec4 scene = texelFetch(scene_depth, ivec2(gl_FragCoord.xy), 0);
@@ -746,5 +751,9 @@ void main() {
 #ifndef SINGLE_OUTPUT
     float k = p.fix_factor != 0u ? float(p.fix) : c.a;
     factor = vec4(way != 0u ? 1.0 : k / 128.0);
+#elif !defined(UINT_OUTPUT)
+    // (Kuon patch.) No second output for the blend's factor: it goes in the alpha (blend_ops bit 28), in a pass that
+    // writes the colour alone (gs_renderer.cpp's FactorInAlpha; the alpha in a pass of its own).
+    if (((p.blend_ops >> 28) & 1u) != 0u) colour.a = (p.fix_factor != 0u ? float(p.fix) : c.a) / 128.0;
 #endif
 }

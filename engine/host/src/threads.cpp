@@ -1219,6 +1219,22 @@ bool ThreadSyscall(lifted::Context& c, s32 number, u64& result) {
             }
             result = 0;
             return true;
+        // Kuon patch: both were ignored, so a terminated thread went on running.
+        case 0x25: case -0x26: {                     // TerminateThread / iTerminateThread(id)
+            Thread* t = Find(a0);
+            if (!t || t == s.current || t->state == State::Dormant) { result = u64(s64(-1)); return true; }
+            t->state = State::Dormant;               // its fiber is replaced by the next StartThread
+            t->suspended = false;
+            t->wakeups = 0;
+            t->priority = t->initial_priority;
+            result = a0;
+            return true;
+        }
+        case 0x21: {                                 // DeleteThread(id): numbers are not used again
+            Thread* t = Find(a0);
+            result = t && t != s.current && t->state == State::Dormant ? u64(a0) : u64(s64(-1));
+            return true;
+        }
         case 0x2F: case -0x2F:                       // GetThreadId / iGetThreadId
             result = s.current ? s.current->id : 1;
             return true;

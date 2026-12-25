@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <tuple>
 #include <unordered_map>
@@ -310,6 +311,22 @@ void MemoryBarrier(VkCommandBuffer cmd) {
                          nullptr, 0, nullptr);
 }
 
+/* (Kuon patch.) What passes drew into the attachments, before the next pass into them: Transition says nothing
+   between two passes into the same target (its layout the same), and passes are not ordered with each other
+   without a barrier - a tiler ran the next one's tiles on the picture from before the one ahead of it, whose
+   draws were lost (Kuon's lanterns' halos on Mali). Only the attachments' stages: nothing else waits. */
+void AttachmentBarrier(VkCommandBuffer cmd) {
+    ++g_barriers;
+    VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    const VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                        VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    vkCmdPipelineBarrier(cmd, stages, stages, 0, 1, &b, 0, nullptr, 0, nullptr);
+}
+
 /* decode.comp's push constants: GsTextureDecode without the CLUT. */
 struct DecodeParams {
     std::uint32_t tbp, tbw, psm, tw, th, wms, wmt, minu, maxu, minv, maxv, texa_lo, ta1, csa;
@@ -435,6 +452,13 @@ bool ShaderBlend(const GsDrawState& s) {
     // it would read more than the GS has - Burnout 3's picture copied into
     // its 16-bit display buffer, blended over the last, came out 9 brighter
     // in the dark) - unless the blender can (Blender16).
+    // (Kuon patch: but not the usual alpha blend, Cs * As + Cd * (1 - As). Kuon's gate scene blends thousands of
+    // triangles so into a small 16-bit buffer, a copy and a pass each. The blender does it with eight bits a
+    // channel, not the GS's five: a rounding's difference. PS2HOST_GPU_EXACT_16BIT=1 for the GS's own.)
+    static const bool exact = std::getenv("PS2HOST_GPU_EXACT_16BIT") != nullptr;
+    if (Is16Bit(s.psm) && !exact && s.a == BlendColour::Source && s.b == BlendColour::Dest &&
+        s.c == BlendAlpha::Source && s.d == BlendColour::Dest)
+        return false;
     if (Is16Bit(s.psm)) return Blender16(s) == 0;
     if (s.a == s.b) return false;
     // The destination's alpha as the factor (C = Ad): over 128 on the GS,
@@ -449,6 +473,12 @@ bool ShaderBlend(const GsDrawState& s) {
     // strength of almost nothing.
     if (s.c == BlendAlpha::Dest) return s.fbw <= 2 || s.sprite_prim;
     return s.c == BlendAlpha::Fix && s.fix > 0x80;
+}
+/* (Kuon patch.) Without dual-source blending (many a Mali): the blend's factor C (As or FIX, over 128) can only be the
+   output's alpha, which the GS writes too, as it is. The factor in the alpha of a pass that writes the colour alone,
+   the alpha in one of its own. (Written over 255 before, one half of its strength: an opaque surface half through.) */
+bool FactorInAlpha(const GsDrawState& s) {
+    return !g_dual_source_blend && s.blend && s.a != s.b && s.c != BlendAlpha::Dest && !ShaderBlend(s);
 }
 constexpr std::uint32_t kShaderBlend = 1u << 15;
 // A native mesh draw's pipeline: gs_mesh.vert its vertex stage, no vertex input (the mesh in set 3).
@@ -504,6 +534,12 @@ std::uint32_t PipelineKey(const GsDrawState& s) {
 VkPipelineColorBlendAttachmentState Blending(std::uint32_t key, bool dual_source) {
     VkPipelineColorBlendAttachmentState b{};
     b.colorWriteMask = ~(key >> 9) & 0xF;           // R, G, B, A are bits 0-3, as Vulkan has them
+    if (!b.colorWriteMask && g_vk_mask_by_blend) {
+        b.blendEnable = VK_TRUE;
+        b.srcColorBlendFactor = b.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        b.dstColorBlendFactor = b.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        return b;
+    }
     if (!(key & 1) || (key >> 13) & 3) return b;    // (a logic op replaces blending)
     if (key & kShaderBlend) return b;               // (the shader blends)
     const auto a = BlendColour((key >> 1) & 3), bb = BlendColour((key >> 3) & 3), d = BlendColour((key >> 7) & 3);
@@ -538,6 +574,102 @@ VkPipelineColorBlendAttachmentState Blending(std::uint32_t key, bool dual_source
     b.blendEnable = VK_TRUE;
     return b;
 }
+
+/* (Kuon patch.) AFAIL as it counts: KEEP where the failing pixels' colour write leaves the target as it was.
+   Kuon draws its scenery blended (Cs * As + Cd * (1 - As), any A and B) with the test As > 0 and FB_ONLY, into a
+   24-bit target: a failing pixel's As is 0, its blend is Cd itself, and there is no alpha to write. Two passes and,
+   where triangles overlap, a batch a triangle otherwise: 8,000 batches a picture. */
+std::uint32_t Afail(const GsDrawState& s) {
+    if (s.afail == 0 || s.afail == 2) return s.afail;
+    const bool fails_at_zero = (s.atst == 6 && s.aref == 0) || (s.atst == 5 && s.aref == 1) || (s.atst == 7 && s.aref == 0);
+    const bool no_alpha = (s.psm & 0xFu) == 1 || (s.fbmsk >> 24) == 0xFFu;
+    static const bool whole = std::getenv("PS2HOST_GPU_WHOLE_AFAIL") != nullptr;       // (to compare)
+    return !whole && fails_at_zero && no_alpha && !Is16Bit(s.psm) && s.blend && !s.pabe && s.c == BlendAlpha::Source &&
+                   s.d == BlendColour::Dest ? 0 : s.afail;
+}
+
+/* (Kuon patch.) ATST NEVER: no pixel passes, all are drawn by what AFAIL keeps - one pass with nothing to test, not
+   two, the first of which shades every pixel to throw it away (Kuon's fog: a dozen sprites over the whole screen a
+   picture, RGB_ONLY). PS2HOST_GPU_NEVER_TWICE=1: as before. */
+bool AllFail(const GsDrawState& s) {
+    static const bool twice = std::getenv("PS2HOST_GPU_NEVER_TWICE") != nullptr;
+    return !twice && s.alpha_test && s.atst == 0;
+}
+
+/* Whether the alpha test takes two passes over the batch: the passing pixels, then the failing ones. */
+bool TwoPass(const GsDrawState& s) {
+    if (!s.alpha_test || s.atst == 1 || AllFail(s)) return false;
+    const std::uint32_t afail = Afail(s);
+    return ((afail == 1 || afail == 2) && s.depth && s.depth_write) || afail == 3;
+}
+
+/* (Kuon patch.) The GS pixels a batch in two passes has drawn: a primitive begins a batch of its own only where it
+   covers one of them, not where it meets the rectangle round all of them - in Kuon's grass and leaves (unblended,
+   As > 0, FB_ONLY) nearly every triangle does: 3,900 batches a picture. PS2HOST_GPU_BATCH_RECT=1: the rectangle. */
+class Coverage {
+public:
+    /* `scale`: the internal resolution - its own pixels, which sample at (i + 0.5) / scale - 0.5 (gs.vert). */
+    bool Hits(const GsVertex* v, std::size_t count, std::uint32_t scale) { return Walk(v, count, float(scale), false); }
+    void Add(const GsVertex* v, std::size_t count, std::uint32_t scale) { Walk(v, count, float(scale), true); }
+    void Clear() {
+        for (int y = lo_; y <= hi_; ++y) std::memset(rows_[y], 0, sizeof rows_[y]);
+        lo_ = kSize;
+        hi_ = -1;
+    }
+
+private:
+    static constexpr int kSize = 2048;
+    std::uint64_t rows_[kSize][kSize / 64] = {};
+    int lo_ = kSize, hi_ = -1;
+
+    bool Span(int y, int x0, int x1, bool add) {        // [x0, x1)
+        x0 = std::max(x0, 0);
+        x1 = std::min(x1, kSize);
+        if (x0 >= x1) return false;
+        std::uint64_t* row = rows_[y];
+        for (int w = x0 / 64; w <= (x1 - 1) / 64; ++w) {
+            std::uint64_t bits = ~std::uint64_t(0);
+            if (w == x0 / 64) bits &= ~std::uint64_t(0) << (x0 % 64);
+            if (w == (x1 - 1) / 64) bits &= ~std::uint64_t(0) >> (63 - (x1 - 1) % 64);
+            if (add) row[w] |= bits;
+            else if (row[w] & bits) return true;
+        }
+        return false;
+    }
+    struct At { float x, y; };
+    static At Place(const GsVertex& v, float scale) {       // (gs.vert's `edge`: what starts at 0 reaches out)
+        const auto one = [scale](float c) { return scale > 1.0f && c <= 0.0f ? -1.0f : (c + 0.5f) * scale - 0.5f; };
+        return {one(v.x), one(v.y)};
+    }
+    /* A triangle's pixels: those whose whole coordinates lie in it, the first of an edge in and the last out, so
+       two that share an edge share no pixel. */
+    bool Walk(const GsVertex* v, std::size_t count, float scale, bool add) {
+        for (std::size_t i = 0; i + 2 < count; i += 3) {
+            const At at3[3] = {Place(v[i], scale), Place(v[i + 1], scale), Place(v[i + 2], scale)};
+            const At *a = &at3[0], *b = &at3[1], *c = &at3[2];
+            if (b->y < a->y) std::swap(a, b);
+            if (c->y < a->y) std::swap(a, c);
+            if (c->y < b->y) std::swap(b, c);
+            const int y0 = std::max(0, int(std::ceil(std::max(a->y, -1.0f))));
+            const int y1 = std::min(kSize, int(std::ceil(std::min(c->y, float(kSize)))));
+            if (y0 >= y1) continue;
+            if (add) {
+                lo_ = std::min(lo_, y0);
+                hi_ = std::max(hi_, y1 - 1);
+            }
+            const auto on = [](const At* p, const At* q, float y) {
+                return q->y > p->y ? p->x + (q->x - p->x) * (y - p->y) / (q->y - p->y) : p->x;
+            };
+            for (int y = y0; y < y1; ++y) {
+                const float at = float(y), l = on(a, c, at), r = at < b->y ? on(a, b, at) : on(b, c, at);
+                const float left = std::clamp(std::min(l, r), -1.0f, float(kSize));
+                const float right = std::clamp(std::max(l, r), -1.0f, float(kSize));
+                if (Span(y, int(std::ceil(left)), int(std::ceil(right)), add)) return true;
+            }
+        }
+        return false;
+    }
+};
 
 bool SameBatch(const GsDrawState& x, const GsDrawState& y) {
     // Most primitives come with the very state of the one before (the
@@ -594,6 +726,11 @@ public:
        meshes, the effects. PS2HOST_TEXTURE_BUDGET_MB to test another. */
     std::uint64_t TextureBudget() const override {
         if (const char* mb = std::getenv("PS2HOST_TEXTURE_BUDGET_MB")) return std::uint64_t(std::atoll(mb)) << 20;
+#ifdef __ANDROID__
+        // (Kuon patch: a phone's heap is its RAM. A quarter of it, filled by the character select's thousands of
+        // short-lived textures, took the app past 4 GB and Android ended it. 256 MB: the same pictures, as fast.)
+        return std::uint64_t(256) << 20;
+#endif
         VkPhysicalDeviceMemoryProperties mp;
         vkGetPhysicalDeviceMemoryProperties(g_.gpu, &mp);
         VkDeviceSize largest = 0;
@@ -609,8 +746,7 @@ public:
         const bool feedback = state.textured && state.texture_target && state.tex_fbp == state.fbp &&
                               state.tex_fbw == state.fbw;
         const bool depth_written = state.depth && state.depth_write;
-        const bool two_pass = state.alpha_test && state.atst != 1 &&
-                              (((state.afail == 1 || state.afail == 2) && depth_written) || state.afail == 3);
+        const bool two_pass = TwoPass(state);
         return DrawsMeshes() && !feedback && !ShaderBlend(state) && !two_pass && !state.sprite;
     }
     void UploadMesh(std::uint64_t key, const void* quads, std::size_t quad_count, const std::uint32_t* indices,
@@ -781,6 +917,7 @@ private:
        blur: layers each drawn over the last, as one batch read all from the
        picture before them - a fainter blur). */
     bool drawn_any_ = false;
+    std::unique_ptr<Coverage> covered_ = std::make_unique<Coverage>();     /* (Kuon patch: two passes' batches) */
     int drawn_x0_ = 0, drawn_y0_ = 0, drawn_x1_ = 0, drawn_y1_ = 0;     /* pixels, inclusive */
     /* The batch's sprites (DrawTriangles: those meeting another edge to edge
        reach that edge): where on the screen and in the texture, and their
@@ -950,12 +1087,16 @@ private:
        (tiles outside it neither loaded nor stored), the depth-stencil
        stored only if a draw wrote it, loaded only if one read it. */
     bool defer_passes_ = false;
+    std::uint64_t capped_recording_ = 0, capped_from_ = 0;      // Flush: the passes in this command buffer
     VkCommandBuffer pass_cmd_ = VK_NULL_HANDLE;
     VkRenderingAttachmentInfo pass_colour_{}, pass_z_{};
     VkRect2D pass_area_{};                  // the image's whole, at the pass's start
     std::int32_t pass_x0_ = 0, pass_y0_ = 0, pass_x1_ = 0, pass_y1_ = 0;    // the draws' bounds (x1, y1 past)
     bool pass_drew_ = false, pass_depth_read_ = false, pass_depth_written_ = false;
     std::vector<VkImage> pass_sampled_;     // the images the open deferred pass's draws read
+    // (Kuon patch.) Whether one of them reads the CLUT buffer: a PSMT8H target's texels alone go through it in the
+    // shader, every other palettized texture is decoded with it before. PS2HOST_GPU_CLUT_ENDS_PASS=1: taken as read.
+    bool pass_clut_read_ = false;
     /* Work recorded beside the open deferred pass - ahead of it, the pass
        left open - where it writes nothing the pass's draws read: no image of
        theirs (`image`, or none: VK_NULL_HANDLE) and not the CLUT buffer
@@ -963,7 +1104,8 @@ private:
        first, as always. */
     template <typename F>
     void RecordBeside(VkImage image, bool clut, F&& record) {
-        if (pass_cmd_ && !clut &&
+        static const bool always = std::getenv("PS2HOST_GPU_CLUT_ENDS_PASS") != nullptr;
+        if (pass_cmd_ && !(clut && (always || pass_clut_read_)) &&
             (!image || std::find(pass_sampled_.begin(), pass_sampled_.end(), image) == pass_sampled_.end())) {
             ++g_beside;
             g_.RecordInPass(std::forward<F>(record));
@@ -2603,6 +2745,7 @@ void VulkanGsRenderer::BeginRendering(VkCommandBuffer cmd, const VkRenderingInfo
         whole.width = std::min(whole.width, most.width);
         whole.height = std::min(whole.height, most.height);
     }
+    AttachmentBarrier(cmd);
     if (g_vk_path != kVk12RenderPass) {
         vkCmdBeginRendering(cmd, &ri);
         return;
@@ -2791,7 +2934,8 @@ void VulkanGsRenderer::MemoryWrite(std::uint32_t begin, std::uint32_t end, const
 void VulkanGsRenderer::MemoryPatch(const std::uint32_t* words, std::size_t count) {
     if (!count || !patch_pipeline_) return;
     Flush();
-    g_.Record([&](VkCommandBuffer cmd) {
+    // (Kuon patch: beside the open pass, as MemoryWrite's.)
+    RecordBeside(VK_NULL_HANDLE, false, [&](VkCommandBuffer cmd) {
         MemoryBarrier(cmd);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, patch_pipeline_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, patch_layout_, 0, 1, &swizzle_set_, 0, nullptr);
@@ -4020,7 +4164,9 @@ void VulkanGsRenderer::ClutRows(const std::uint32_t* clut, std::uint32_t rows) {
     rows &= 0xFFFF;
     if (!rows) return;
     Flush();                        // what is pending samples through the old rows
-    g_.Record([&](VkCommandBuffer cmd) {
+    // (Kuon patch: beside the open pass where none of its draws reads them. Kuon loads a palette for nearly every
+    // texture: some 25 passes a picture ended for it, the whole target and its depth stored and loaded each time.)
+    RecordBeside(VK_NULL_HANDLE, true, [&](VkCommandBuffer cmd) {
         MemoryBarrier(cmd);
         for (std::uint32_t r = 0; r < 16;) {
             if (!(rows >> r & 1)) {
@@ -4400,9 +4546,7 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
     // (Burnout 3's crash titles: the black outline drawn four times, the
     // letters' fill over them - the outline's soft edges came out on top, as
     // dark streaks through the letters).
-    const bool depth_written = state.depth && state.depth_write;
-    const bool two_pass = state.alpha_test && state.atst != 1 && count >= 3 &&
-                          (((state.afail == 1 || state.afail == 2) && depth_written) || state.afail == 3);
+    const bool two_pass = count >= 3 && TwoPass(state);
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     if (feedback || shader_blend || two_pass) {
         float fx0 = 1e30f, fy0 = 1e30f, fx1 = -1e30f, fy1 = -1e30f;
@@ -4432,8 +4576,11 @@ void VulkanGsRenderer::DrawTriangles(const GsDrawState& state, const GsVertex* v
         const auto overlaps = [&](int l, int t, int r, int bottom) {
             return drawn_any_ && r >= drawn_x0_ && l <= drawn_x1_ && bottom >= drawn_y0_ && t <= drawn_y1_;
         };
-        if ((feedback && overlaps(tu0, tv0, tu1, tv1)) || ((shader_blend || two_pass) && overlaps(x0, y0, x1, y1)))
+        static const bool rect = std::getenv("PS2HOST_GPU_BATCH_RECT") != nullptr;
+        if ((feedback && overlaps(tu0, tv0, tu1, tv1)) || (shader_blend && overlaps(x0, y0, x1, y1)) ||
+            (two_pass && overlaps(x0, y0, x1, y1) && (rect || covered_->Hits(v, count, scale_))))
             Flush();
+        if (two_pass) covered_->Add(v, count, scale_);
         // What the copy must hold: the texels as CLAMP leaves them.
         if (feedback) {
             const int w = int(tw), h = int(th);
@@ -4587,9 +4734,7 @@ void VulkanGsRenderer::DrawTriangleRun(const GsDrawState& state, const GsVertex*
                                        std::size_t prims) {
     const bool feedback = state.textured && state.texture_target && state.tex_fbp == state.fbp &&
                           state.tex_fbw == state.fbw;
-    const bool depth_written = state.depth && state.depth_write;
-    const bool two_pass = state.alpha_test && state.atst != 1 &&
-                          (((state.afail == 1 || state.afail == 2) && depth_written) || state.afail == 3);
+    const bool two_pass = TwoPass(state);
     if (per < 3 || per % 3 || feedback || ShaderBlend(state) || two_pass || state.sprite ||
         (scale_ > 1 && state.textured && !state.texture_target)) {
         for (std::size_t i = 0; i < prims; ++i) DrawTriangles(state, v + i * per, per);
@@ -4694,6 +4839,7 @@ void VulkanGsRenderer::FlatQuadRange(FlatQuad& q, const GsDrawState& state) {
 void VulkanGsRenderer::Flush() {
     RecordShuffle();
     drawn_any_ = false;
+    covered_->Clear();
     sprites_.clear();
     quads_.clear();
     last_flat_valid_ = false;
@@ -4853,8 +4999,11 @@ void VulkanGsRenderer::Flush() {
     std::vector<Pass> passes;
     if (!state_.alpha_test || state_.atst == 1) {
         passes = {{2, depth_write, mask}};
+    } else if (AllFail(state_)) {
+        const std::uint32_t afail = state_.afail;           // KEEP: nothing at all
+        if (afail) passes = {{2, afail == 2 && depth_write, afail == 1 ? mask : afail == 2 ? 0u : mask & 0x7u}};
     } else {
-        switch (state_.afail) {
+        switch (Afail(state_)) {
             case 0: passes = {{0, depth_write, mask}}; break;                                   // KEEP
             case 1:                                                                              // FB_ONLY
                 if (depth_write) passes = {{0, true, mask}, {1, false, mask}};
@@ -4866,6 +5015,20 @@ void VulkanGsRenderer::Flush() {
                 break;
             default: passes = {{0, depth_write, mask}, {1, false, mask & 0x7u}}; break;          // RGB_ONLY
         }
+    }
+    const bool factor_in_alpha = !logic && FactorInAlpha(state_);
+    if (factor_in_alpha) {
+        std::vector<Pass> two;
+        for (const Pass& pass : passes) {
+            if (!(pass.write_mask & 8u) || !(pass.write_mask & 7u)) { two.push_back(pass); continue; }
+            const Pass colour{pass.mode, pass.depth_write, pass.write_mask & 7u}, alpha{pass.mode, false, 8u};
+            // (The alpha against the depth its colour left, so under nothing of the same batch - GEQUAL passes what
+            // it wrote; GREATER would not: before it there.)
+            const bool before = state_.depth && (state_.ztst & 3) == 3 && pass.depth_write;
+            two.push_back(before ? alpha : colour);
+            two.push_back(before ? colour : alpha);
+        }
+        passes.swap(two);
     }
     params.fge = state_.fog;
     params.fogcol = state_.fogcol;
@@ -5030,6 +5193,7 @@ void VulkanGsRenderer::Flush() {
                 pass_x1_ = pass_y1_ = INT32_MIN;
                 pass_drew_ = pass_depth_read_ = pass_depth_written_ = false;
                 pass_sampled_.clear();
+                pass_clut_read_ = false;
                 drawn_ = DrawState{};           // (a secondary inherits no state)
             } else {
                 BeginRendering(cmd, ri, ri.renderArea.extent);
@@ -5108,6 +5272,7 @@ void VulkanGsRenderer::Flush() {
             }
             if (pass_cmd_ && sc.extent.width && sc.extent.height) {
                 pass_drew_ = true;
+                pass_clut_read_ = pass_clut_read_ || (params.textured && (params.tex_format & 0xFFu) == 4u);
                 if (std::find(pass_sampled_.begin(), pass_sampled_.end(), bound->image) == pass_sampled_.end())
                     pass_sampled_.push_back(bound->image);
                 pass_x0_ = std::min(pass_x0_, sc.offset.x);
@@ -5183,8 +5348,11 @@ void VulkanGsRenderer::Flush() {
                     for (std::uint32_t op = logic ? 1 : 0; op <= (logic ? 2u : 0u); ++op) {
                         const std::uint32_t op_key = op ? ((key & (0xFu << 9)) | op << 13) : key;
                         params.afail = pass.mode;
+                        params.atst = pass.mode == 2 || !state_.alpha_test ? 1 : state_.atst;   // (2: no test)
                         params.pabe = half;
                         params.logic = op;
+                        params.blend_ops &= ~(1u << 28);
+                        if (factor_in_alpha && !(pass.write_mask & 8u)) params.blend_ops |= 1u << 28;
                         // PS2HOST_GPU_UBERSHADER=1: every draw with the whole shader.
                         static const bool whole = std::getenv("PS2HOST_GPU_UBERSHADER") != nullptr;
                         const std::uint32_t full_key =
@@ -5231,6 +5399,19 @@ void VulkanGsRenderer::Flush() {
     }
     pending_.clear();
     ranges_.clear();
+    // (Kuon patch: a picture's work was handed to the GPU only at its end. Kuon's gate scene ends some 4,000 passes
+    // a picture, each its own secondary command buffer on Android, and the uploads and vertices beside them kept
+    // until then: gigabytes, and the driver's allocation failed. Handed over every so many passes instead.)
+    static const std::uint64_t most = [] {
+        const char* set = std::getenv("PS2HOST_GPU_PASSES_A_SUBMIT");
+        return set ? std::uint64_t(std::atoll(set)) : std::uint64_t(256);       // 0: only at the picture's end
+    }();
+    if (g_.recording_id() != capped_recording_) {
+        capped_recording_ = g_.recording_id();
+        capped_from_ = g_passes;
+    } else if (most && !mesh && g_passes - capped_from_ >= most) {
+        g_.Flush();
+    }
 }
 
 bool VulkanGsRenderer::ReadDepth(std::uint32_t zbp, std::uint32_t width, std::uint32_t height,

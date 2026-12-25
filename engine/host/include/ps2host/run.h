@@ -375,6 +375,7 @@ u64 GsBusyMicroseconds();
 /* How long the GPU has worked on what --gpu handed it, in all (microseconds;
    0 without it, or where the GPU keeps no time). */
 u64 GpuBusyMicroseconds();
+u64 GpuWriteBacks();
 bool UntilFrameReached();
 /* --gs-trace-frame: trace the GS during one frame. */
 void SetGsTraceFrame(long long frame);

@@ -9,8 +9,13 @@ layout(push_constant) uniform Params {
     layout(offset = 16) uint datm;
 } p;
 
+// (Kuon patch.) The depth written as it is (there is no depth test, so nowhere): Mali's drivers before r40 and Adreno
+// 5xx's before 512.384 write the stencil of a pixel discarded where no depth is written (PPSSPP's Vulkan driver bugs).
+layout(depth_unchanged) out float gl_FragDepth;
+
 void main() {
     float alpha = texelFetch(target, ivec2(gl_FragCoord.xy), 0).a * 255.0;
     uint bit = alpha >= 127.5 ? 1u : 0u;
     if (bit != p.datm) discard;
+    gl_FragDepth = gl_FragCoord.z;
 }

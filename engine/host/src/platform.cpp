@@ -115,6 +115,9 @@ cpu_set_t BigCores(int* count) {
         }
     }
     if (!fewer) *count = 0;             // one cluster: nothing to choose
+    // (Kuon patch.) Two or three big cores for four or five heavy threads (Snapdragon 712: two): they would wait for
+    // each other there while the others idle. Left to the system.
+    if (*count < 4) *count = 0;
     return set;
 }
 

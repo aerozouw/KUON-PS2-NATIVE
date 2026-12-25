@@ -43,6 +43,7 @@
  */
 
 #include <algorithm>
+#include <utility>
 #include <atomic>
 #include <thread>
 #include <bitset>
@@ -236,6 +237,9 @@ struct Owned {
 
 /* A texture decoded into the renderer (--gpu). */
 struct Cached {
+    std::vector<u32> own;           // (Kuon patch) OwnBlocks: the blocks its texels are in
+    std::vector<u32> own_pages;     // ...and the pages those are in; none where not known (OwnPages)
+    bool own_asked = false;
     u64 renderer_key = 0;
     // A texture pack's replacement (texture_pack.h): drawn instead, or its
     // file still being read (looked for again each time it is drawn); as of
@@ -339,6 +343,8 @@ struct Bridge {
         }
     }
     u64 next_texture = 1;
+    // (Kuon patch.) Per page of the GPU's local memory, `serial` as an image was last written back over it.
+    std::vector<u64> page_written = std::vector<u64>(512, 0);
     u64 serial = 0;                 // counts GPU draws, so a texture knows if one went over it
     // Bumped when an image starts holding drawing memory lacks, or reaches
     // further: until then, an image Use has checked against the others needs
@@ -349,6 +355,11 @@ struct Bridge {
     // 256-byte block, which copy is current.
     enum : u8 { kSame = 0, kCpuNewer = 1, kGpuNewer = 2 };
     std::vector<u8> blocks = std::vector<u8>(16384, kSame);
+    /* (Kuon patch.) Of a kGpuNewer block, the 32-bit words the CPU wrote whole since (ApplyPatch: both copies have
+       them), a bit each. Kuon loads its textures and 64-byte CLUTs over a buffer it draws shadows into: a block
+       written in part stayed the GPU's, and all that touched it was decoded again on the GPU every picture. */
+    std::vector<u64> cpu_words = std::vector<u64>(16384, 0);
+    bool clut_read = false;         // LoadClut: the CLUT's own words are the CPU's, its neighbours' not wanted
     u64 downloads = 0, uploads = 0;  // blocks copied GPU -> CPU, CPU -> GPU
     // Why blocks came back to the CPU (PS2HOST_GPU_LOG): 0 a texture decoded,
     // 1 the GS model reading, 2 the GS model writing.
@@ -405,6 +416,8 @@ std::map<std::string, u64> g_decode_kinds;      // PS2HOST_GPU_COUNT
 
 }  // namespace
 
+/* (Kuon patch.) The images written back to the GPU's memory so far: many a picture is work done over and over. */
+u64 GpuWriteBacks() { return g_bridge ? g_bridge->write_backs : 0; }
 u64 GpuBusyMicroseconds() { return ps2gpu::GpuBusyNanoseconds() / 1000; }
 
 /* SetPresentAtBlankEnd's (the GS thread's): a frame's picture waits, from
@@ -548,6 +561,10 @@ void WriteBack(Bridge& b, Owned& o) {
     // every format): the fog's triangles in splitscreen's lower view, a few
     // columns each, wrote back the depth buffer's whole width ~110 times a
     // frame.
+    if (o.dirty_begin < o.dirty_end) {
+        ++b.serial;
+        for (u32 p = o.dirty_begin / 32; p <= (o.dirty_end - 1) / 32 && p < 512; ++p) b.page_written[p] = b.serial;
+    }
     u32 first_col = 0, end_col = o.x1;
     ColumnsOf(o, o.dirty_pages, o.x1, &first_col, &end_col);
     o.dirty_pages.reset();
@@ -573,9 +590,25 @@ void WriteBack(Bridge& b, Owned& o) {
         ++b.write_backs;
         std::fill(b.blocks.begin() + std::min(o.dirty_begin, 16384u),
                   b.blocks.begin() + std::min(o.dirty_end, 16384u), Bridge::kGpuNewer);
+        std::fill(b.cpu_words.begin() + std::min(o.dirty_begin, 16384u),
+                  b.cpu_words.begin() + std::min(o.dirty_end, 16384u), 0);
     }
     o.dirty_begin = ~0u;
     o.dirty_end = 0;
+}
+
+bool TextureRange();
+
+/* (Kuon patch.) Whether image `o` holds drawing, not written back, in a page of blocks [begin, end) - for readers.
+   (A writer still asks by the range: a write-back later covers the rows between the pages drawn, the written too.) */
+bool DirtyIn(const Owned& o, u32 begin, u32 end) {
+    if (!o.gpu_newer || o.dirty_begin >= end || begin >= o.dirty_end) return false;
+    if (TextureRange()) return true;
+    begin = std::max(begin, o.dirty_begin);
+    end = std::min(end, o.dirty_end);
+    for (u32 p = begin / 32; p <= (end - 1) / 32; ++p)
+        if (o.dirty_pages.test(p % 512)) return true;
+    return false;
 }
 
 /* Before the CPU reads or writes local memory [begin, end): what the GPU drew
@@ -586,7 +619,8 @@ void Sync(Bridge& b, u32 begin, u32 end, bool write, const Owned* except = nullp
     ++g_mutations;
     ApplyPatch(b);
     for (auto& [key, o] : b.owned)
-        if (&o != except && o.gpu_newer && o.dirty_begin < end && begin < o.dirty_end) WriteBack(b, o);
+        if (&o != except && (write ? o.gpu_newer && o.dirty_begin < end && begin < o.dirty_end : DirtyIn(o, begin, end)))
+            WriteBack(b, o);
     {
         Timed timed(Section::GpuSync);
         const TimelineStep step("sync: memory for the CPU");
@@ -675,6 +709,11 @@ void ApplyPatch(Bridge& b) {
         u32 value;
         std::memcpy(&value, memory + std::size_t(word) * 4, 4);
         words.insert(words.end(), {word, value, mask});
+        if (mask == 0xFFFFFFFFu) {
+            u64& has = b.cpu_words[word / 64];
+            has |= u64(1) << (word % 64);
+            if (has == ~u64(0)) b.blocks[word / 64] = Bridge::kSame;     // (written whole, in parts)
+        }
     }
     b.renderer->MemoryPatch(words.data(), masks.size());
     b.patched_words += masks.size();
@@ -944,6 +983,50 @@ u64 ClutHash(const Bridge& b, u32 psm, u32 csa) {
     return hash;
 }
 
+/* (Kuon patch.) PS2HOST_GPU_EXACT_BLOCKS=0: the ranges alone, as before. */
+bool ExactBlocks() {
+    static const bool on = [] {
+        const char* e = std::getenv("PS2HOST_GPU_EXACT_BLOCKS");
+        return !e || *e != '0';
+    }();
+    return on;
+}
+
+/* (Kuon patch.) PS2HOST_GPU_TEXTURE_RANGE=1: a texture taken as drawn over where a draw touched any row of its range
+   of blocks, as before - not only where it touched a page its texels are in. Kuon draws some models with no texture
+   set (TEX0 0: one texel at address 0, the frame's own first pixel): each triangle of them anywhere on the screen
+   wrote the whole frame back and ended the pass, ~100 a picture in the mansion's corridors. */
+bool TextureRange() {
+    static const bool on = std::getenv("PS2HOST_GPU_TEXTURE_RANGE") != nullptr;
+    return on;
+}
+
+/* Whether the GPU drew over block `i` and has not written it back. */
+bool DrawnOver(const Bridge& b, u32 i) {
+    for (const auto& [key, o] : b.owned)
+        if (o.gpu_newer && o.dirty_begin <= i && i < o.dirty_end && (TextureRange() || o.dirty_pages.test(i / 32 % 512)))
+            return true;
+    return false;
+}
+
+/* Whether the CPU has every entry of the CLUT a CSM1 load reads, whatever else its blocks hold. */
+bool ClutOnCpu(const Bridge& b, u32 cbp, u32 cpsm, bool eight) {
+    if (cpsm != gs::PSMCT32 && cpsm != gs::PSMCT16 && cpsm != gs::PSMCT16S) return false;
+    u32 checked = ~0u;
+    for (u32 i = 0; i < (eight ? 256u : 16u); ++i) {
+        u32 nibble = 0;
+        const u32 at = eight ? gs::Memory::Address(cbp, 1, i % 16, i / 16, cpsm, &nibble)
+                             : gs::Memory::Address(cbp, 1, i % 8, i / 8, cpsm, &nibble);
+        const u32 block = at / 256 % 16384, word = at / 4 % 64;
+        if (block != checked) {
+            if (DrawnOver(b, block)) return false;
+            checked = block;
+        }
+        if (b.blocks[block] == Bridge::kGpuNewer && !(b.cpu_words[block] >> word & 1)) return false;
+    }
+    return true;
+}
+
 /* A CLUT load (on_clut_load): from the GPU's copy of local memory when the
    GPU holds its blocks newer - the race's crash and glow scenes load CLUTs
    from images just drawn, and bringing those back waited ~8 ms each - else
@@ -961,10 +1044,17 @@ bool LoadClut(Bridge& b, u64 tex0, u64 texa) {
         b.clut_gpu &= ~rows;
         return false;
     }
+    ApplyPatch(b);
+    if (ExactBlocks() && ClutOnCpu(b, cbp, cpsm, psm == gs::PSMT8 || psm == gs::PSMT8H)) {
+        b.clut_cpu |= rows;
+        b.clut_gpu &= ~rows;
+        b.clut_read = true;
+        return false;
+    }
     Timed timed(Section::GpuSync);
     const TimelineStep step("sync: a CLUT load");
     for (auto& [key, o] : b.owned)
-        if (o.gpu_newer && o.dirty_begin < cbp + 8 && cbp < o.dirty_end) WriteBack(b, o);
+        if (DirtyIn(o, cbp, cbp + 8)) WriteBack(b, o);
     Coherent(b, cbp, cbp + 8, true);
     ps2gpu::GsClutLoad load;
     load.cbp = cbp;
@@ -988,7 +1078,7 @@ bool LoadClut(Bridge& b, u64 tex0, u64 texa) {
    over them and not yet swizzled into GPU memory, or GPU memory newer. */
 bool GpuHolds(const Bridge& b, u32 begin, u32 end) {
     for (const auto& [key, o] : b.owned)
-        if (o.gpu_newer && o.dirty_begin < end && begin < o.dirty_end) return true;
+        if (DirtyIn(o, begin, end)) return true;
     end = std::min(end, 16384u);
     for (u32 i = begin; i < end; ++i)
         if (b.blocks[i] == Bridge::kGpuNewer) return true;
@@ -1032,6 +1122,34 @@ bool Replace(Bridge& b, Cached& t) {
     t.decoded_serial = b.serial;
     ++b.replacements;
     return true;
+}
+
+// (Kuon patch.) The blocks a texture's texels are in, in order; none for the formats not known here.
+void OwnBlocks(std::vector<u32>* own, u32 psm, u32 tbp, u32 tbw, u32 tw, u32 th, const gs::MipLevels& mips) {
+    u32 bw = 0, bh = 0;
+    switch (psm) {
+        case gs::PSMCT32: case gs::PSMCT24: bw = 8; bh = 8; break;
+        case gs::PSMCT16: case gs::PSMCT16S: bw = 16; bh = 8; break;
+        case gs::PSMT8: bw = 16; bh = 16; break;
+        case gs::PSMT4: bw = 32; bh = 16; break;
+        default: return;
+    }
+    for (u32 n = 0; n < mips.count; ++n)
+        for (u32 y = 0; y < std::max(1u, th >> n); y += bh)
+            for (u32 x = 0; x < std::max(1u, tw >> n); x += bw) {
+                u32 nibble = 0;
+                own->push_back(gs::Memory::Address(n ? mips.tbp[n] : tbp, n ? mips.tbw[n] : tbw, x, y, psm, &nibble) / 256 % 16384);
+            }
+    std::sort(own->begin(), own->end());
+    own->erase(std::unique(own->begin(), own->end()), own->end());
+}
+
+/* (Kuon patch.) Whether image `o` has drawn into a page of the texture's and not written it back. */
+bool DirtyUnder(const Owned& o, const Cached& t) {
+    if (!o.gpu_newer) return false;
+    for (const u32 p : t.own_pages)
+        if (o.dirty_pages.test(p)) return true;
+    return false;
 }
 
 u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32 auto_levels = 1) {
@@ -1080,6 +1198,23 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
             if (o.begin < t.end && t.begin < o.full_end) t.over.push_back(&o);
         t.owned_seen = b.owned.size();
     }
+    if (!t.own_asked) {
+        t.own_asked = true;
+        if (!TextureRange() && Bits(c.clamp, 0, 2) < 2 && Bits(c.clamp, 2, 2) < 2) {
+            if (t.own.empty()) OwnBlocks(&t.own, psm, tbp, tbw, tw, th, mips);
+            for (const u32 i : t.own)
+                if (t.own_pages.empty() || t.own_pages.back() != i / 32) t.own_pages.push_back(i / 32);
+        } else if (!TextureRange() && t.begin < t.end) {        // a region's: every page it may read
+            for (u32 p = t.begin / 32; p <= (t.end - 1) / 32 && p < 512; ++p) t.own_pages.push_back(p);
+        }
+    }
+    if (!t.own_pages.empty()) {
+        for (const Owned* o : t.over)
+            if (t.valid && o->drawn_serial > t.decoded_serial && DirtyUnder(*o, t) && !HighBitsOf24(psm, o->psm)) t.valid = false;
+        if (t.valid)
+            for (const u32 p : t.own_pages)
+                if (b.page_written[p] > t.decoded_serial) t.valid = false;
+    } else
     for (const Owned* o : t.over)
         if (o->drawn_serial > t.decoded_serial && o->begin < t.end && t.begin < o->drawn_end &&
             !HighBitsOf24(psm, o->psm))
@@ -1100,7 +1235,8 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
     bool gpu_holds_now = false;
     auto gpu_decode = [&] {
         for (auto& [okey, o] : b.owned)
-            if (o.gpu_newer && o.dirty_begin < t.end && t.begin < o.dirty_end && !HighBitsOf24(psm, o.psm))
+            if (o.gpu_newer && o.dirty_begin < t.end && t.begin < o.dirty_end && !HighBitsOf24(psm, o.psm) &&
+                (t.own_pages.empty() || DirtyUnder(o, t)))
                 WriteBack(b, o);
         Coherent(b, t.begin, t.end, true);
         ps2gpu::GsTextureDecode d;
@@ -1161,6 +1297,39 @@ u64 CachedTexture(Bridge& b, const gs::Context& c, u64 texa, u32 tw, u32 th, u32
         t.decoded_serial = b.serial;
         ++b.gpu_decodes;
     };
+    // (Kuon patch: the blocks from its first to its last hold others' too, the GPU's newer among them - its own,
+    // if the CPU has them all, compared with what was decoded before.)
+    if (!t.valid && ExactBlocks() && !(clut_rows & ~b.clut_cpu) && GpuHolds(b, t.begin, t.end) &&
+        Bits(c.clamp, 0, 2) < 2 && Bits(c.clamp, 2, 2) < 2 && !texture_pack::Active()) {
+        ApplyPatch(b);
+        if (t.own.empty()) OwnBlocks(&t.own, psm, tbp, tbw, tw, th, mips);
+        bool on_cpu = !t.own.empty();
+        for (const u32 i : t.own)
+            if (b.blocks[i] == Bridge::kGpuNewer || DrawnOver(b, i)) { on_cpu = false; break; }
+        if (on_cpu) {
+            Timed timed(Section::GpuSync);
+            const TimelineStep step("sync: a texture's own blocks");
+            u64 content = 0x9E3779B97F4A7C15ull;
+            const u8* memory = gs::TheGs().memory.data();
+            for (std::size_t n = 0; n < t.own.size();) {
+                std::size_t m = n + 1;
+                while (m < t.own.size() && t.own[m] == t.own[m - 1] + 1) ++m;
+                content = (content ^ Hash(memory + std::size_t(t.own[n]) * 256, (m - n) * 256)) * 0xFF51AFD7ED558CCDull;
+                n = m;
+            }
+            if (!t.decoded || content != t.content) {
+                t.replaced = t.pack_pending = false;
+                gpu_decode();
+                t.content = content;
+                ++b.decodes;
+            } else {
+                ++b.unchanged;
+                t.decoded_serial = b.serial;
+            }
+            b.Validated(&t);
+            t.decoded = true;
+        }
+    }
     // The GPU has newer blocks, or the CLUT rows it reads are only there:
     // decoded there without a look at the CPU's copy.
     if (!t.valid && (GpuHolds(b, t.begin, t.end) || (clut_rows & ~b.clut_cpu))) {
@@ -3287,6 +3456,8 @@ bool StartGpuRenderer(std::string* error, GpuMode mode, bool show) {
     if (bridge.primary) {
         g.rasterize = false;
         g.on_memory = [](u32 begin, u32 end, bool write) {
+            const bool clut = std::exchange(g_bridge->clut_read, false);
+            if (clut && !write) return;             // (LoadClut looked)
             g_bridge->cause = write ? 2 : 1;
             Sync(*g_bridge, begin, end, write);
         };
@@ -3369,6 +3540,8 @@ void GpuSetScale(u32 scale) {
 void PresentWaiting() {
     if (!g_present_waits) return;
     g_present_waits = false;
+    // (Kuon patch.) shown_rate=30: every second picture shown. The game still steps, and draws, each blank.
+    if ((g_present_frame & 1) && !g_between && Setting("shown_rate", "60") == "30") return;
     if (ps2gpu::Display* display = WindowDisplay()) {
         const bool pace = !VirtualClock() && (g_between || SettingOn("frame_pacing", FramePacingDefault()));    // (PC SETTINGS)
         // (Its blank, for the GPU's done time: the locked blanks' lead, NoteGpuDone.)

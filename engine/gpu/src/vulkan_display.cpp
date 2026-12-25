@@ -194,6 +194,11 @@ private:
     /* Acquires the next swapchain image and begins the command buffer:
        false (with *ok) when there is nothing to present into. */
     bool BeginPresent(std::uint32_t* index, bool* ok);
+    /* (Kuon patch.) The window's surface gone (a phone's app left for another) and made again when the app is back:
+       without it every picture after was refused, the screen black with the game going on. */
+    bool RemakeSurface();
+    bool surface_lost_ = false;
+    std::chrono::steady_clock::time_point surface_tried_{};
     /* Clears the swapchain image, blits `source` (TRANSFER_SRC) to it 4:3,
        submits and presents. */
     bool FinishPresent(std::uint32_t index, VkImage source, std::uint32_t width, std::uint32_t height);
@@ -460,9 +465,32 @@ bool VulkanDisplay::MakeDevice() {
     return CreateSwapchain();
 }
 
+bool VulkanDisplay::RemakeSurface() {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - surface_tried_ < std::chrono::milliseconds(100)) return false;
+    surface_tried_ = now;
+    DestroySwapchain();
+    if (surface_) vkDestroySurfaceKHR(instance_, surface_, nullptr);
+    surface_ = VK_NULL_HANDLE;
+    // (None while the app is behind another: asked again.)
+    if (!SDL_Vulkan_CreateSurface(window_, instance_, nullptr, &surface_)) {
+        surface_ = VK_NULL_HANDLE;
+        return false;
+    }
+    std::fprintf(stderr, "[display] the window's surface made again\n");
+    surface_lost_ = false;
+    stale_ = true;
+    return true;
+}
+
 bool VulkanDisplay::CreateSwapchain() {
-    VkSurfaceCapabilitiesKHR caps;
-    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu_, surface_, &caps);
+    VkSurfaceCapabilitiesKHR caps{};
+    const VkResult asked = surface_ ? vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu_, surface_, &caps)
+                                    : VK_ERROR_SURFACE_LOST_KHR;
+    if (asked == VK_ERROR_SURFACE_LOST_KHR) {
+        surface_lost_ = true;           // (made again by the next present: RemakeSurface)
+        return true;
+    }
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window_, &w, &h);
     extent_ = caps.currentExtent.width != 0xFFFFFFFFu ? caps.currentExtent
@@ -551,7 +579,12 @@ bool VulkanDisplay::CreateSwapchain() {
     latency.latencyModeEnable = VK_TRUE;
     if (low_latency_) sci.pNext = &latency;
     VkSwapchainKHR created = VK_NULL_HANDLE;
-    if (!Check(vkCreateSwapchainKHR(device_, &sci, nullptr, &created), "vkCreateSwapchainKHR")) return false;
+    const VkResult made = vkCreateSwapchainKHR(device_, &sci, nullptr, &created);
+    if (made == VK_ERROR_SURFACE_LOST_KHR) {
+        surface_lost_ = true;
+        return true;
+    }
+    if (!Check(made, "vkCreateSwapchainKHR")) return false;
     DestroySwapchain();
     swapchain_ = created;
     ApplyBoost();
@@ -691,10 +724,12 @@ bool VulkanDisplay::BeginPresent(std::uint32_t* index, bool* ok) {
         return false;
     };
     auto t0 = stamp();
+    if (surface_lost_ && !RemakeSurface()) return miss("no surface of the window's", VK_ERROR_SURFACE_LOST_KHR);
     if (stale_ && !CreateSwapchain()) {
         *ok = false;
         return false;
     }
+    if (surface_lost_) return miss("no surface of the window's", VK_ERROR_SURFACE_LOST_KHR);
     if (!swapchain_ || extent_.width == 0 || extent_.height == 0) return false;
     // Presenting from the caller's thread (PresentImage: the GS thread's,
     // unpaced), the waits for a slot and an image are bounded (bounded_):
@@ -728,6 +763,11 @@ bool VulkanDisplay::BeginPresent(std::uint32_t* index, bool* ok) {
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         stale_ = true;
         return miss("the swapchain out of date", r);
+    }
+    if (r == VK_ERROR_SURFACE_LOST_KHR) {
+        std::fprintf(stderr, "[display] the window's surface lost\n");
+        surface_lost_ = true;
+        return miss("the window's surface lost", r);
     }
     if (r != VK_SUBOPTIMAL_KHR && !Check(r, "vkAcquireNextImageKHR")) {
         *ok = false;
@@ -769,8 +809,8 @@ void VulkanDisplay::DrawOverlay(VkImage target) {
     // (And below the touch controls' button at the top's middle.)
     std::uint32_t x = 16, y = 16;
 #ifdef __ANDROID__
-    x = std::uint32_t(std::max(0, shown_x0_.load())) + 16;
-    y = extent_.height / 9;
+    x = std::uint32_t(std::max(0, shown_x0_.load())) + 6;
+    y = 6;                                              // (Kuon patch: in the corner, beside that button)
 #endif
     if (overlay_right_.load() && extent_.width > overlay_width_ + 32) x = extent_.width - overlay_width_ - 16;
     if (overlay_centred_.load() && extent_.width > overlay_width_ && extent_.height > overlay_height_) {
@@ -1794,7 +1834,10 @@ bool VulkanDisplay::Submit(std::uint32_t index) {
     const bool remake = r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR;
 #endif
     if (remake) stale_ = true;
-    else if (!Check(r, "vkQueuePresentKHR")) return false;
+    else if (r == VK_ERROR_SURFACE_LOST_KHR) {
+        std::fprintf(stderr, "[display] the window's surface lost\n");
+        surface_lost_ = true;
+    } else if (!Check(r, "vkQueuePresentKHR")) return false;
     return true;
 }
 

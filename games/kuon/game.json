@@ -1,0 +1,7 @@
+{
+  "name": "Kuon (SLUS-21007)",
+  "title": "Kuon",
+  "version": "0.0.1-dev",
+  "iso": "../../Kuon.iso",
+  "executable": "SLUS_210.07"
+}

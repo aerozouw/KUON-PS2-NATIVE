@@ -34,6 +34,15 @@ import android.widget.Toast;
 import org.libsdl.app.SDLActivity;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 
 public class PortActivity extends SDLActivity {
     private static final String TAG = "ps2port";
@@ -70,7 +79,101 @@ public class PortActivity extends SDLActivity {
         File dir = getExternalFilesDir(null);
         if (dir == null) dir = getFilesDir();
         dir.mkdirs();
+        // (SDL asks for these on the game's own thread, before the game reads its settings.)
+        // (Kuon patch: first where to download the app from, each time.)
+        final CountDownLatch done = new CountDownLatch(1);
+        final boolean ask = getPreferences(MODE_PRIVATE).getBoolean(KEY_GRAPHICS, true);
+        runOnUiThread(() -> Notice.show(this, () -> {
+            if (ask) askGraphics(true, done::countDown);
+            else done.countDown();
+        }));
+        try { done.await(); } catch (InterruptedException ignored) { }
         return new String[] {"--android-home", dir.getAbsolutePath()};
+    }
+
+    /* (Kuon patch.) The graphics settings, asked at the start and from the
+       controls' editor: kept in pc_settings.ini, the game's own file, which
+       it reads as it starts. `shown_rate`: 30 shows every second picture;
+       the game steps and draws each blank all the same. `resolution`: whole
+       multiples of the PS2's 640x448. */
+    private static final String KEY_GRAPHICS = "ask_graphics";
+    private static final String[] RESOLUTIONS = {"original", "2x", "3x"};
+
+    private void askGraphics(boolean starting, Runnable after) {
+        if (isFinishing() || isDestroyed()) { after.run(); return; }
+        final StartMenu menu = new StartMenu(this, "Settings",
+                                             new File(settingsFile().getParentFile(), "banner.png").getPath());
+        menu.two();
+        final int[] rate = menu.choice("Frame rate", null, new String[] {"30 FPS", "60 FPS"},
+                                       "30".equals(setting("shown_rate", "60")) ? 0 : 1);
+        final int[] again = menu.choice("Show at start", null, new String[] {"Yes", "No"},
+                                        getPreferences(MODE_PRIVATE).getBoolean(KEY_GRAPHICS, true) ? 0 : 1);
+        final int now = Arrays.asList(RESOLUTIONS).indexOf(setting("resolution", "original"));
+        final int[] quality = menu.choice("Resolution", "Higher looks sharper but runs hotter.",
+                                          new String[] {"480p", "720p", "1080p"}, Math.max(0, now));
+        menu.two();
+        final int[] stick = menu.choice("Movement stick", "Floating follows your thumb.",
+                                        new String[] {"Fixed", "Floating"}, touch != null && touch.isStickFree() ? 1 : 0);
+        final boolean load = "on".equals(setting("fps_detail", "off"));
+        final int[] figures = menu.choice("Performance display", "Full adds CPU and GPU load.",
+                                          new String[] {"Off", "FPS", "Full"},
+                                          !"on".equals(setting("fps_counter", "off")) ? 0 : load ? 2 : 1);
+        final Runnable keep = () -> {
+            // (In the game: at once. Before the file is written: the engine writes its own there too.)
+            if (!starting) nativePerformance(figures[0] > 0, figures[0] == 2);
+            Map<String, String> chosen = new LinkedHashMap<>();
+            chosen.put("shown_rate", rate[0] == 0 ? "30" : "60");
+            chosen.put("resolution", RESOLUTIONS[quality[0]]);
+            chosen.put("fps_counter", figures[0] > 0 ? "on" : "off");
+            chosen.put("fps_detail", figures[0] == 2 ? "on" : "off");
+            writeSettings(chosen);
+            getPreferences(MODE_PRIVATE).edit().putBoolean(KEY_GRAPHICS, again[0] == 0).apply();
+            if (touch != null) touch.setStickFree(stick[0] == 1);
+        };
+        // (The start's: on to the game, or on to it with the controls' editor open.)
+        if (starting && touch != null)
+            menu.buttons(new String[] {"Start game", "Edit buttons"},
+                         new Runnable[] {keep, () -> { keep.run(); touch.openEditor(); }});
+        else if (starting) menu.buttons(new String[] {"Start game"}, new Runnable[] {keep});
+        else menu.buttons(new String[] {"Save", "Cancel"}, new Runnable[] {() -> {
+                keep.run();
+                Toast.makeText(this, "Frame rate and resolution apply the next time you open the game.",
+                               Toast.LENGTH_LONG).show();
+            }, () -> { }});
+        menu.show(after);
+    }
+
+    private File settingsFile() {
+        File dir = getExternalFilesDir(null);
+        return new File(dir != null ? dir : getFilesDir(), "pc_settings.ini");
+    }
+
+    private List<String> settingLines() {
+        try {
+            return new ArrayList<>(Files.readAllLines(settingsFile().toPath(), StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            return new ArrayList<>();       // (none yet)
+        }
+    }
+
+    private String setting(String key, String otherwise) {
+        for (String line : settingLines())
+            if (line.startsWith(key + "=")) return line.substring(key.length() + 1).trim();
+        return otherwise;
+    }
+
+    private void writeSettings(Map<String, String> chosen) {
+        List<String> lines = settingLines();
+        for (Map.Entry<String, String> one : chosen.entrySet()) {
+            lines.removeIf(line -> line.startsWith(one.getKey() + "="));
+            lines.add(one.getKey() + "=" + one.getValue());
+        }
+        try {
+            Files.write(settingsFile().toPath(), lines, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            Log.w(TAG, "cannot write the settings: " + e);
+            Toast.makeText(this, "The settings could not be saved.", Toast.LENGTH_LONG).show();
+        }
     }
 
     private WifiManager.MulticastLock lanLock;
@@ -114,7 +217,20 @@ public class PortActivity extends SDLActivity {
                 nativeTouchPad(0, 0x80, 0x80, 0x80, 0x80);
                 nativeTouchShown(shown);
             }
+            /* F12, the engine's capture of the next frame, for looking into a wrong picture. */
+            @Override public void onCapture() {
+                onNativeKeyDown(android.view.KeyEvent.KEYCODE_F12);
+                onNativeKeyUp(android.view.KeyEvent.KEYCODE_F12);
+                Toast.makeText(PortActivity.this, "Frame recorded.", Toast.LENGTH_SHORT).show();
+            }
+            @Override public void onGraphics() {
+                askGraphics(false, () -> { });
+            }
         });
+        if (!prefs.getBoolean("told_editor", false)) {
+            prefs.edit().putBoolean("told_editor", true).apply();
+            Toast.makeText(this, "Tap the sliders button at the top to edit the buttons.", Toast.LENGTH_LONG).show();
+        }
     }
 
     /* The touch controls shown or hidden from the game's settings (called
@@ -312,6 +428,8 @@ public class PortActivity extends SDLActivity {
     public static native void nativeTouchPad(int buttons, int lx, int ly, int rx, int ry);
     /* Whether they are shown (a controller among the game's then). */
     public static native void nativeTouchShown(boolean shown);
+    /* What the performance display shows: the pictures a second, the load too. */
+    public static native void nativePerformance(boolean fps, boolean load);
     /* Whether a physical keyboard is attached. */
     public static native void nativeKeyboard(boolean present);
     /* The phone's tilt as a wheel, in degrees (right side down: positive). */

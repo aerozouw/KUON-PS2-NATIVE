@@ -817,7 +817,7 @@ void DrawOverlay(const std::vector<std::string>& lines) {
     // yellow (the one chosen).
     const std::uint32_t screen = std::max(480u, g_display->PixelHeight());
 #ifdef __ANDROID__
-    const int line = std::max(14, int(screen / 30));      // (a phone: a small screen)
+    const int line = std::max(14, int(screen / 40));      // (a phone: a small screen)
 #else
     const int line = std::max(14, int(screen / 48));
 #endif
@@ -917,7 +917,13 @@ void RefreshOverlay(bool force) {
         // "fps_detail" (a phone's PERFORMANCE OVERLAY at FPS + CPU): which
         // part is busy - the one near 100% the limit.
         if (SettingOn("fps_detail", false)) {
-            const std::string load = HeavyThreadLoad();
+            std::string load = HeavyThreadLoad();
+#ifdef __ANDROID__
+            // (Kuon patch: narrow, clear of the button at the top's middle.)
+            if (load.rfind("CPU ", 0) == 0) load.erase(0, 4);
+            for (std::size_t at; (at = load.find("  ")) != std::string::npos;) load.erase(at, 1);
+#endif
+            const std::size_t first = lines.size() - 1;     // the FPS's line
             if (!load.empty()) lines.push_back(load);
             // The GPU's own time on the game's drawing (its timestamps): near
             // 100% it is the limit, not the processor.
@@ -929,7 +935,12 @@ void RefreshOverlay(bool force) {
             if (last_ns && busy >= last_ns && seconds > 0) {
                 char gpu[48];
                 std::snprintf(gpu, sizeof gpu, "GPU %d%%", int(100.0 * double(busy - last_ns) / 1e9 / seconds + 0.5));
+#ifdef __ANDROID__
+                lines[first] += std::string("  ") + gpu;
+#else
+                (void)first;
                 lines.push_back(gpu);
+#endif
             }
             last_ns = busy;
             last_at = now;

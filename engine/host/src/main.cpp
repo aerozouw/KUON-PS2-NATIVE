@@ -360,6 +360,12 @@ extern "C" JNIEXPORT void JNICALL Java_org_ps2port_PortActivity_nativeTouchPad(J
     state.r2 = (buttons & (1 << 9)) ? 255 : 0;
     ps2gpu::SetTouchPad(state);
 }
+/* (Kuon patch.) What the display at the top left shows, changed as the game runs: the pictures a second, the load too. */
+extern "C" JNIEXPORT void JNICALL Java_org_ps2port_PortActivity_nativePerformance(JNIEnv*, jclass, jboolean fps,
+                                                                                  jboolean load) {
+    ps2host::SetSettingOn("fps_counter", fps);
+    ps2host::SetSettingOn("fps_detail", load);
+}
 extern "C" JNIEXPORT void JNICALL Java_org_ps2port_PortActivity_nativeTouchShown(JNIEnv*, jclass, jboolean shown) {
     ps2gpu::ShowTouchPad(shown != JNI_FALSE);
 }
